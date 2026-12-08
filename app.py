@@ -75,6 +75,9 @@ ERRORS = [
     (r"duration|longer than", "الفيديو أطول من ساعة."),
     (r"timed out|timeout|connection (refused|reset)|temporary failure|network is unreachable|http error 5\d\d", "الموقع مش بيرد دلوقتي. جرّب تاني بعد شوية."),
     (r"http error 403|forbidden", "الموقع رفض الطلب. جرّب تاني أو لينك تاني."),
+    (r"failed to extract any player response|sign in to confirm|confirm you.{0,3}re not a bot",
+     "يوتيوب رافض يسلّم الفيديو لسيرفر. ده مش عيب في اللينك، يوتيوب نفسه بيقفل التحميل من السيرفرات."),
+    (r"unable to extract next\.?js data", "سناب شات غيّر صفحته والأداة مش قادرة تقراها دلوقتي. اللينك صح بس التحميل منه واقف."),
     (r"impersonate|curl_cffi", "السيرفر ناقصه أداة مطلوبة للموقع ده."),
 ]
 
