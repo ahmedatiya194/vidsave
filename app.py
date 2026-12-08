@@ -17,6 +17,8 @@ MAX_CONCURRENT = 2
 MAX_FILESIZE = "600M"
 MAX_DURATION = 3600
 PER_IP_PER_HOUR = 25
+STALL_SECONDS = 70      # a job that makes no progress this long is killed
+HARD_SECONDS = 280      # absolute cap for one download
 
 app = Flask(__name__, static_folder=None)
 
@@ -115,7 +117,7 @@ def run_download(jid, url):
         "yt-dlp",
         "--impersonate", "chrome",
         "--no-playlist", "--no-warnings", "--newline", "--progress", "--no-part",
-        "--socket-timeout", "20", "--retries", "3", "--fragment-retries", "3",
+        "--socket-timeout", "15", "--retries", "1", "--fragment-retries", "3",
         "--max-filesize", MAX_FILESIZE,
         "--match-filter", "duration < %d" % MAX_DURATION,
         "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
@@ -129,7 +131,23 @@ def run_download(jid, url):
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, bufsize=1, errors="replace")
+        started = time.time()
+        last_seen = [time.time()]
+
+        def watchdog():
+            while proc.poll() is None:
+                time.sleep(3)
+                idle = time.time() - last_seen[0]
+                if idle > STALL_SECONDS or (time.time() - started) > HARD_SECONDS:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    return
+
+        threading.Thread(target=watchdog, daemon=True).start()
         for line in proc.stdout:
+            last_seen[0] = time.time()
             line = line.rstrip()
             if not line:
                 continue
@@ -156,8 +174,10 @@ def run_download(jid, url):
     files = [f for f in outdir.glob("*")
              if f.is_file() and f.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
     if rc != 0 or not files:
-        set_job(jid, status="error", error=arabic_error("\n".join(tail)),
-                log="\n".join(tail)[-1200:])
+        msg = arabic_error("\n".join(tail))
+        if not tail or not any(w in "\n".join(tail).lower() for w in ("error", "unable", "sign in", "private")):
+            msg = "الموقع خد وقت طويل وماردّش. جرّب لينك تاني أو موقع تاني."
+        set_job(jid, status="error", error=msg, log="\n".join(tail)[-1200:])
         return
 
     best = max(files, key=lambda f: f.stat().st_size)
