@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Single-user video downloader. Paste a link, get an mp4 on the phone."""
+import os, re, json, socket, subprocess, threading, time, uuid, shutil, ipaddress
+from collections import defaultdict
+from pathlib import Path
+from urllib.parse import urlparse, quote
+
+from flask import Flask, request, jsonify, send_file, abort, Response
+
+BASE = Path(__file__).resolve().parent
+STATIC = BASE / "static"
+WORK = Path(os.environ.get("DL_WORK", "/tmp/dlwork"))
+WORK.mkdir(parents=True, exist_ok=True)
+
+TTL_SECONDS = 1800
+MAX_CONCURRENT = 2
+MAX_FILESIZE = "600M"
+MAX_DURATION = 3600
+PER_IP_PER_HOUR = 25
+
+app = Flask(__name__, static_folder=None)
+
+JOBS = {}
+LOCK = threading.Lock()
+SEM = threading.Semaphore(MAX_CONCURRENT)
+HITS = defaultdict(list)
+
+
+def rate_ok(ip):
+    now = time.time()
+    with LOCK:
+        recent = [t for t in HITS[ip] if now - t < 3600]
+        if len(recent) >= PER_IP_PER_HOUR:
+            HITS[ip] = recent
+            return False
+        recent.append(now)
+        HITS[ip] = recent
+        return True
+
+
+def clean_url(raw):
+    u = (raw or "").strip()
+    if not u or len(u) > 2000:
+        return None
+    if not re.match(r"^https?://", u, re.I):
+        return None
+    host = urlparse(u).hostname or ""
+    if not host or "." not in host:
+        return None
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return u
+    for info in infos:
+        try:
+            addr = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+            return None
+    return u
+
+
+ERRORS = [
+    (r"sign in to confirm|confirm you.{0,3}re not a bot", "يوتيوب رافض التحميل من السيرفر دلوقتي. جرّب موقع تاني أو لينك تاني."),
+    (r"private video|this video is private|is private", "الفيديو ده خاص، مش متاح للتحميل."),
+    (r"login required|requires authentication|log ?in to|sign in to view|account is required|please log in", "الموقع بيطلب تسجيل دخول للفيديو ده، فمش هينفع يتحمّل."),
+    (r"not available in your country|geo.?restrict|blocked in your country|not available in your region", "الفيديو مش متاح في مصر."),
+    (r"age.?restrict|confirm your age|inappropriate for some users", "الفيديو مقفول بسبب السن."),
+    (r"unsupported url|no suitable inf(o|ormation) ?extractor|is not a valid url|unable to extract", "اللينك ده مش مدعوم."),
+    (r"video unavailable|has been removed|no longer available|http error 404|not found|does not exist", "الفيديو مش موجود أو اتمسح."),
+    (r"max.?filesize|larger than|file is larger", "الفيديو أكبر من 600 ميجا، صعب يتحمّل على السيرفر."),
+    (r"duration|longer than", "الفيديو أطول من ساعة."),
+    (r"timed out|timeout|connection (refused|reset)|temporary failure|network is unreachable|http error 5\d\d", "الموقع مش بيرد دلوقتي. جرّب تاني بعد شوية."),
+    (r"http error 403|forbidden", "الموقع رفض الطلب. جرّب تاني أو لينك تاني."),
+    (r"impersonate|curl_cffi", "السيرفر ناقصه أداة مطلوبة للموقع ده."),
+]
+
+
+def arabic_error(text):
+    low = (text or "").lower()
+    for pattern, msg in ERRORS:
+        if re.search(pattern, low):
+            return msg
+    return "مش قادر أحمّل الفيديو ده. جرّب لينك تاني."
+
+
+def set_job(jid, **kw):
+    with LOCK:
+        job = JOBS.get(jid)
+        if job:
+            job.update(kw)
+
+
+def cleanup_job(jid):
+    with LOCK:
+        job = JOBS.pop(jid, None)
+    if job:
+        shutil.rmtree(job["dir"], ignore_errors=True)
+
+
+def reaper():
+    while True:
+        time.sleep(60)
+        now = time.time()
+        with LOCK:
+            stale = [jid for jid, j in JOBS.items() if now - j["created"] > TTL_SECONDS]
+        for jid in stale:
+            cleanup_job(jid)
+
+
+def run_download(jid, url):
+    outdir = Path(JOBS[jid]["dir"])
+    cmd = [
+        "yt-dlp",
+        "--impersonate", "chrome",
+        "--no-playlist", "--no-warnings", "--newline", "--progress", "--no-part",
+        "--socket-timeout", "20", "--retries", "3", "--fragment-retries", "3",
+        "--max-filesize", MAX_FILESIZE,
+        "--match-filter", "duration < %d" % MAX_DURATION,
+        "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+        "--merge-output-format", "mp4",
+        "--progress-template", "dl:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+        "-o", "%(title).60B.%(ext)s",
+        "--paths", str(outdir),
+        url,
+    ]
+    tail = []
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1, errors="replace")
+        for line in proc.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            if line.startswith("dl:"):
+                parts = line[3:].split("|")
+                try:
+                    p = float(re.sub(r"[^\d.]", "", parts[0]))
+                except (ValueError, IndexError):
+                    p = None
+                if p is not None:
+                    set_job(jid, percent=round(p, 1),
+                            speed=parts[1].strip() if len(parts) > 1 else "",
+                            eta=parts[2].strip() if len(parts) > 2 else "")
+            else:
+                tail.append(line)
+                if len(tail) > 40:
+                    tail.pop(0)
+        proc.wait(timeout=600)
+        rc = proc.returncode
+    except Exception as exc:
+        set_job(jid, status="error", error="مش قادر أحمّل الفيديو ده. جرّب تاني.", log=str(exc)[:400])
+        return
+
+    files = [f for f in outdir.glob("*")
+             if f.is_file() and f.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
+    if rc != 0 or not files:
+        set_job(jid, status="error", error=arabic_error("\n".join(tail)),
+                log="\n".join(tail)[-1200:])
+        return
+
+    best = max(files, key=lambda f: f.stat().st_size)
+    if best.suffix.lower() != ".mp4":
+        set_job(jid, status="error", error="الملف نزل بصيغة مش مناسبة للتليفون. جرّب لينك تاني.")
+        return
+    set_job(jid, status="done", percent=100.0, path=str(best),
+            filename=best.name, size=best.stat().st_size, site=urlparse(url).hostname)
+
+
+def _guarded(jid, url):
+    SEM.acquire()
+    try:
+        run_download(jid, url)
+    finally:
+        SEM.release()
+
+
+def start_job(url):
+    jid = uuid.uuid4().hex
+    d = WORK / jid
+    d.mkdir(parents=True, exist_ok=True)
+    with LOCK:
+        JOBS[jid] = {"id": jid, "created": time.time(), "status": "working", "percent": 0.0,
+                     "dir": str(d), "url": url, "site": urlparse(url).hostname,
+                     "speed": "", "eta": "", "filename": None, "size": 0, "error": None}
+    threading.Thread(target=lambda: _guarded(jid, url), daemon=True).start()
+    return jid
+
+
+@app.get("/")
+def index():
+    return Response((STATIC / "index.html").read_text(encoding="utf-8"),
+                    mimetype="text/html; charset=utf-8",
+                    headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return Response((STATIC / "manifest.webmanifest").read_text(encoding="utf-8"),
+                    mimetype="application/manifest+json")
+
+
+@app.get("/sw.js")
+def sw():
+    return Response((STATIC / "sw.js").read_text(encoding="utf-8"),
+                    mimetype="application/javascript",
+                    headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+
+@app.get("/s/<path:name>")
+def static_file(name):
+    target = (STATIC / name).resolve()
+    if STATIC not in target.parents or not target.is_file():
+        abort(404)
+    return send_file(target, conditional=True)
+
+
+@app.get("/healthz")
+def healthz():
+    return jsonify(ok=True, jobs=len(JOBS))
+
+
+@app.post("/api/start")
+def api_start():
+    ip = (request.headers.get("X-Forwarded-For", request.remote_addr or "")).split(",")[0].strip()
+    if not rate_ok(ip):
+        return jsonify(error="كتير أوي على السيرفر. استنى شوية وجرّب تاني."), 429
+    data = request.get_json(silent=True) or {}
+    url = clean_url(data.get("url"))
+    if not url:
+        return jsonify(error="اللينك مش صح. انسخ لينك الفيديو كامل (بيبدأ بـ https) والصقه."), 400
+    with LOCK:
+        running = sum(1 for j in JOBS.values() if j["status"] == "working")
+    if running >= MAX_CONCURRENT:
+        return jsonify(error="السيرفر مشغول بتحميل تاني. استنى دقيقة وجرّب."), 429
+    return jsonify(job=start_job(url))
+
+
+@app.get("/api/job/<jid>")
+def api_job(jid):
+    with LOCK:
+        job = JOBS.get(jid)
+        if not job:
+            return jsonify(error="التحميل ده خلص أو اتلغى. ابدأ من الأول."), 404
+        out = {"status": job["status"], "percent": job["percent"], "speed": job.get("speed", ""),
+               "eta": job.get("eta", ""), "error": job.get("error"),
+               "filename": job.get("filename"), "size": job.get("size", 0)}
+    return jsonify(out)
+
+
+@app.get("/f/<jid>")
+def download_file(jid):
+    with LOCK:
+        job = JOBS.get(jid)
+        if not job or job["status"] != "done":
+            abort(404)
+        path = Path(job["path"])
+        name = job["filename"] or "video.mp4"
+    if not path.is_file():
+        abort(404)
+    resp = send_file(path, mimetype="video/mp4", as_attachment=True,
+                     download_name=name, conditional=True)
+    resp.headers["Content-Disposition"] = "attachment; filename*=UTF-8''%s" % quote(name, safe="")
+    resp.headers["Cache-Control"] = "no-store"
+    threading.Timer(15, lambda: cleanup_job(jid)).start()
+    return resp
+
+
+@app.after_request
+def headers(resp):
+    resp.headers.setdefault("X-Robots-Tag", "noindex, nofollow, noarchive")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return resp
+
+
+@app.get("/robots.txt")
+def robots():
+    return Response("User-agent: *\nDisallow: /\n", mimetype="text/plain")
+
+
+threading.Thread(target=reaper, daemon=True).start()
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT") or os.environ.get("GRADIO_SERVER_PORT") or 7860)
+    try:
+        from waitress import serve
+        serve(app, host="0.0.0.0", port=port, threads=8, channel_timeout=900)
+    except ImportError:
+        app.run(host="0.0.0.0", port=port, threaded=True)

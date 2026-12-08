@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>تحميل فيديوهات</title>
+<meta name="theme-color" content="#0e1116">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" sizes="192x192" href="/s/icon-192.png">
+<link rel="apple-touch-icon" href="/s/icon-180.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="تحميل">
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  :root{
+    --bg:#0e1116; --card:#171c24; --line:#252c38; --txt:#f2f5f9; --dim:#9aa6b8;
+    --accent:#3b82f6; --accent2:#2563eb; --ok:#22c55e; --bad:#ef4444;
+  }
+  html,body{margin:0;height:100%}
+  body{
+    background:var(--bg); color:var(--txt);
+    font-family:"Segoe UI","Noto Naskh Arabic","Tahoma",system-ui,-apple-system,sans-serif;
+    display:flex; flex-direction:column; min-height:100dvh;
+    padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  }
+  main{flex:1; width:100%; max-width:520px; margin:0 auto; padding:28px 18px 20px}
+  .brand{display:flex; align-items:center; gap:10px; margin-bottom:18px}
+  .brand img{width:44px;height:44px;border-radius:12px}
+  h1{font-size:1.45rem; margin:0; letter-spacing:0}
+  .sub{color:var(--dim); font-size:.98rem; line-height:1.7; margin:6px 0 22px}
+  .field{display:flex; gap:8px; margin-bottom:12px}
+  input[type=url]{
+    flex:1; min-width:0; background:var(--card); color:var(--txt);
+    border:1px solid var(--line); border-radius:14px; padding:16px 14px;
+    font-size:1rem; font-family:inherit; direction:ltr; text-align:left;
+  }
+  input[type=url]:focus{outline:none; border-color:var(--accent)}
+  input[type=url]::placeholder{color:#6b7789; direction:rtl; text-align:right}
+  .paste{
+    background:var(--card); color:var(--txt); border:1px solid var(--line);
+    border-radius:14px; padding:0 16px; font-size:.95rem; font-family:inherit;
+  }
+  .go{
+    width:100%; border:0; border-radius:16px; padding:18px; font-size:1.12rem; font-weight:700;
+    font-family:inherit; color:#fff; background:linear-gradient(180deg,var(--accent),var(--accent2));
+    box-shadow:0 6px 18px rgba(37,99,235,.28);
+  }
+  .go:disabled{opacity:.55; box-shadow:none}
+  .go:active{transform:translateY(1px)}
+  .card{background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px; margin-top:16px}
+  .bar{height:10px; background:#0b0f14; border-radius:99px; overflow:hidden; margin:12px 0 8px}
+  .bar>i{display:block; height:100%; width:0; background:linear-gradient(90deg,var(--accent),#60a5fa); transition:width .35s}
+  .row{display:flex; justify-content:space-between; font-size:.9rem; color:var(--dim)}
+  .name{font-size:.95rem; line-height:1.6; word-break:break-word; margin-bottom:4px}
+  .save{
+    display:block; text-align:center; text-decoration:none; margin-top:14px;
+    background:linear-gradient(180deg,#22c55e,#16a34a); color:#fff; font-weight:700;
+    padding:18px; border-radius:16px; font-size:1.1rem;
+    box-shadow:0 6px 18px rgba(22,163,74,.3);
+  }
+  .err{background:#2a1416; border-color:#5b2226; color:#ffd9d9}
+  .err b{display:block; margin-bottom:6px; color:#ff8d8d; font-size:1rem}
+  .again{margin-top:12px; background:#2a3342; color:var(--txt); border:0; border-radius:12px;
+    padding:12px 16px; font-family:inherit; font-size:.95rem}
+  .hint{color:#6b7789; font-size:.82rem; line-height:1.7; margin-top:22px; text-align:center}
+  .install{display:none; margin-top:16px; width:100%; background:#1d2531; color:#cfe0ff;
+    border:1px solid #2b3a52; border-radius:14px; padding:14px; font-family:inherit; font-size:.95rem}
+  .sites{display:flex; flex-wrap:wrap; gap:6px; margin-top:14px}
+  .sites span{background:#151a22; border:1px solid var(--line); color:#8b97a8;
+    font-size:.78rem; padding:6px 10px; border-radius:99px}
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">
+    <img src="/s/icon-192.png" alt="">
+    <h1>تحميل فيديوهات</h1>
+  </div>
+  <p class="sub">الصق لينك الفيديو من أي موقع، والملف ينزل على تليفونك على طول.</p>
+
+  <form id="f">
+    <div class="field">
+      <input id="url" type="url" inputmode="url" autocomplete="off" autocapitalize="off"
+             spellcheck="false" placeholder="الصق اللينك هنا">
+      <button class="paste" type="button" id="paste">لصق</button>
+    </div>
+    <button class="go" type="submit" id="go">حمّل الفيديو</button>
+  </form>
+
+  <section id="work" class="card" hidden>
+    <div class="name" id="jobname">جاري التحميل…</div>
+    <div class="bar"><i id="bar"></i></div>
+    <div class="row"><span id="pct">0%</span><span id="spd"></span></div>
+  </section>
+
+  <section id="done" class="card" hidden>
+    <div class="name" id="doneName"></div>
+    <div class="row"><span id="doneSize"></span><span>جاهز</span></div>
+    <a class="save" id="save" href="#" download>حفظ الفيديو على التليفون</a>
+  </section>
+
+  <section id="err" class="card err" hidden>
+    <b>مش هينفع</b>
+    <div id="errMsg"></div>
+    <button class="again" type="button" id="again">جرّب لينك تاني</button>
+  </section>
+
+  <div class="sites">
+    <span>يوتيوب</span><span>تيك توك</span><span>انستجرام</span><span>فيس بوك</span>
+    <span>تليجرام</span><span>سناب شات</span><span>إكس</span><span>وأي موقع تاني</span>
+  </div>
+
+  <button class="install" id="install">ثبّت البرنامج على الشاشة الرئيسية</button>
+  <p class="hint">الملف بيتشال من السيرفر بعد ما ينزل، ولينك التحميل بيتشال كمان.<br>لو التحميل وقف، دوس «حمّل الفيديو» تاني.</p>
+</main>
+
+<script>
+(function(){
+  var $ = function(id){ return document.getElementById(id); };
+  var form = $('f'), input = $('url'), go = $('go');
+  var work = $('work'), done = $('done'), err = $('err');
+  var bar = $('bar'), pct = $('pct'), spd = $('spd'), jobname = $('jobname');
+  var doneName = $('doneName'), doneSize = $('doneSize'), save = $('save'), errMsg = $('errMsg');
+  var poll = null, current = null;
+
+  function fmtSize(n){
+    if (!n) return '';
+    var mb = n / (1024*1024);
+    return mb >= 1 ? (Math.round(mb*10)/10) + ' ميجا' : Math.round(n/1024) + ' كيلو';
+  }
+  function show(el){ [work,done,err].forEach(function(x){ x.hidden = (x !== el); }); }
+  function hideAll(){ [work,done,err].forEach(function(x){ x.hidden = true; }); }
+  function stopPoll(){ if (poll) { clearInterval(poll); poll = null; } }
+
+  function fail(msg){
+    stopPoll();
+    errMsg.textContent = msg || 'حصلت مشكلة. جرّب تاني.';
+    show(err);
+    go.disabled = false; go.textContent = 'حمّل الفيديو';
+  }
+
+  function ok(job){
+    stopPoll();
+    current = job;
+    go.disabled = false; go.textContent = 'حمّل فيديو تاني';
+    doneName.textContent = job.filename || 'الفيديو';
+    doneSize.textContent = fmtSize(job.size);
+    save.href = '/f/' + job.id;
+    show(done);
+    // try to land the file without an extra tap; the button stays as fallback
+    setTimeout(function(){ try { save.click(); } catch(e){} }, 500);
+  }
+
+  function tick(id){
+    fetch('/api/job/' + id, {cache:'no-store'}).then(function(r){
+      if (!r.ok) throw new Error('gone');
+      return r.json();
+    }).then(function(j){
+      if (j.status === 'done') return ok({id:id, filename:j.filename, size:j.size});
+      if (j.status === 'error') return fail(j.error);
+      var p = j.percent || 0;
+      bar.style.width = Math.max(3, p) + '%';
+      pct.textContent = Math.round(p) + '%';
+      spd.textContent = (j.speed || '') + (j.eta && j.eta !== 'Unknown' ? ' · فاضل ' + j.eta : '');
+      if (j.filename) jobname.textContent = j.filename;
+    }).catch(function(){ fail('التحميل وقف. جرّب تاني.'); });
+  }
+
+  form.addEventListener('submit', function(e){
+    e.preventDefault();
+    var u = (input.value || '').trim();
+    if (!u) { input.focus(); return; }
+    stopPoll(); hideAll();
+    go.disabled = true; go.textContent = 'بستنى…';
+    bar.style.width = '3%'; pct.textContent = '0%'; spd.textContent = '';
+    jobname.textContent = 'بنجهّز التحميل…';
+    show(work);
+    fetch('/api/start', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({url: u})
+    }).then(function(r){ return r.json().then(function(j){ return {ok:r.ok, j:j}; }); })
+      .then(function(res){
+        if (!res.ok || !res.j.job) return fail(res.j.error);
+        var id = res.j.job;
+        tick(id);
+        poll = setInterval(function(){ tick(id); }, 1500);
+      }).catch(function(){ fail('مش قادر أوصل للسيرفر. اتأكد من النت وجرّب تاني.'); });
+  });
+
+  $('again').addEventListener('click', function(){ hideAll(); input.value=''; input.focus();
+    go.disabled=false; go.textContent='حمّل الفيديو'; });
+  $('paste').addEventListener('click', function(){
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      navigator.clipboard.readText().then(function(t){ if (t) input.value = t.trim(); })
+        .catch(function(){ input.focus(); });
+    } else { input.focus(); }
+  });
+
+  var deferred = null;
+  window.addEventListener('beforeinstallprompt', function(e){
+    e.preventDefault(); deferred = e; $('install').style.display = 'block';
+  });
+  $('install').addEventListener('click', function(){
+    if (!deferred) return;
+    deferred.prompt();
+    deferred = null; $('install').style.display = 'none';
+  });
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function(){
+      navigator.serviceWorker.register('/sw.js').catch(function(){});
+    });
+  }
+})();
+</script>
+</body>
+</html>
