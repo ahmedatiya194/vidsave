@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Single-user video downloader. Paste a link, get an mp4 on the phone."""
 import os, re, sys, json, socket, subprocess, threading, time, uuid, shutil, ipaddress, zipfile
+import urllib.request
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlparse, quote
@@ -192,9 +193,73 @@ def run_download(jid, url):
             filename=best.name, size=best.stat().st_size, site=urlparse(url).hostname)
 
 
+IG_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
+def _ig_pick(thumbnails):
+    """Instagram sends the same photo at many sizes. Keep one URL per photo:
+    the untouched original when present, else the biggest scaled copy."""
+    best = {}
+    for t in thumbnails:
+        u = (t or {}).get("url") or ""
+        if not u.startswith("http"):
+            continue
+        key = u.split("?")[0]
+        size = 0
+        m = re.search(r"_p(\d+)", u)
+        if m:
+            size = int(m.group(1))
+        if "dst-jpg_e35" not in u:
+            size = 99999  # the original, uncropped
+        if key not in best or size > best[key][0]:
+            best[key] = (size, u)
+    return [u for _, u in best.values()]
+
+
+def _ig_images(url, outdir):
+    """Instagram photo posts: gallery-dl gets bounced to the login page, but
+    yt-dlp's public web route still returns the post, just with no video.
+    Ask it for the metadata and keep the pictures it lists."""
+    cmd = [sys.executable, "-m", "yt_dlp", "-J", "--ignore-no-formats-error",
+           "--no-warnings", "--impersonate", "chrome", "--socket-timeout", "20", url]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=120).stdout
+        data = json.loads(out)
+    except Exception:
+        return []
+    entries = data.get("entries") or [data]
+    got = []
+    n = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for u in _ig_pick(entry.get("thumbnails") or [])[:4]:
+            n += 1
+            dest = outdir / ("%03d_%s.jpg" % (n, re.sub(r"[^A-Za-z0-9_-]", "", entry.get("id") or "image")))
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": IG_UA, "Referer": "https://www.instagram.com/"})
+                with urllib.request.urlopen(req, timeout=40) as r:
+                    blob = r.read()
+                if len(blob) < 4000:
+                    n -= 1
+                    continue
+                dest.write_bytes(blob)
+                got.append(dest)
+            except Exception:
+                n -= 1
+                continue
+    return got
+
+
 def run_images(jid, url):
     """gallery-dl: one image or a whole album/board."""
     outdir = Path(JOBS[jid]["dir"])
+    if (urlparse(url).hostname or "").lower().endswith("instagram.com"):
+        early = _ig_images(url, outdir)
+        if early:
+            _finish_images(jid, url, early)
+            return
     cmd = [
         sys.executable, "-m", "gallery_dl", "--no-mtime", "--no-part", "--retries", "2",
         "--dest", str(outdir),
@@ -239,6 +304,12 @@ def run_images(jid, url):
         set_job(jid, status="error", error=arabic_error("\n".join(tail)), log="\n".join(tail)[-1200:])
         return
 
+    _finish_images(jid, url, files)
+
+
+def _finish_images(jid, url, files):
+    outdir = Path(JOBS[jid]["dir"])
+    files = sorted(files)
     if len(files) == 1:
         one = files[0]
         set_job(jid, status="done", percent=100.0, path=str(one), filename=one.name.replace("None_", ""),
@@ -246,7 +317,6 @@ def run_images(jid, url):
                 site=urlparse(url).hostname)
         return
 
-    files.sort()
     zip_path = outdir / ("images-%s.zip" % jid[:8])
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
         for f in files:
