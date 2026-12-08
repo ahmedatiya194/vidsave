@@ -265,7 +265,8 @@ def api_job(jid):
             return jsonify(error="التحميل ده خلص أو اتلغى. ابدأ من الأول."), 404
         out = {"status": job["status"], "percent": job["percent"], "speed": job.get("speed", ""),
                "eta": job.get("eta", ""), "error": job.get("error"),
-               "filename": job.get("filename"), "size": job.get("size", 0)}
+               "filename": job.get("filename"), "size": job.get("size", 0),
+               "log": (job.get("log") or "")[-400:] if job["status"] == "error" else ""}
     return jsonify(out)
 
 
