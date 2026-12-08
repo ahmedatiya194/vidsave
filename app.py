@@ -119,7 +119,7 @@ def run_download(jid, url):
         "--no-playlist", "--no-warnings", "--newline", "--progress", "--no-part",
         "--socket-timeout", "15", "--retries", "1", "--fragment-retries", "3",
         "--max-filesize", MAX_FILESIZE,
-        "--match-filter", "duration < %d" % MAX_DURATION,
+        "--match-filter", "duration<?%d" % MAX_DURATION,
         "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
         "--merge-output-format", "mp4",
         "--progress-template", "dl:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
