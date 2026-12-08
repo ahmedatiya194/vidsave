@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Single-user video downloader. Paste a link, get an mp4 on the phone."""
-import os, re, json, socket, subprocess, threading, time, uuid, shutil, ipaddress
+import os, re, sys, json, socket, subprocess, threading, time, uuid, shutil, ipaddress, zipfile
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlparse, quote
@@ -17,6 +17,7 @@ MAX_CONCURRENT = 2
 MAX_FILESIZE = "600M"
 MAX_DURATION = 3600
 PER_IP_PER_HOUR = 25
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".avif")
 STALL_SECONDS = 70      # a job that makes no progress this long is killed
 HARD_SECONDS = 280      # absolute cap for one download
 
@@ -191,28 +192,103 @@ def run_download(jid, url):
             filename=best.name, size=best.stat().st_size, site=urlparse(url).hostname)
 
 
-def _guarded(jid, url):
+def run_images(jid, url):
+    """gallery-dl: one image or a whole album/board."""
+    outdir = Path(JOBS[jid]["dir"])
+    cmd = [
+        sys.executable, "-m", "gallery_dl", "--no-mtime", "--no-part", "--retries", "2",
+        "--dest", str(outdir),
+        "-o", "filename={num:>03}_{filename}.{extension}",
+        "-o", "directory=[]",
+        "-o", "sleep-request=1",
+        url,
+    ]
+    tail = []
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1, errors="replace")
+        started = time.time()
+        last_seen = [time.time()]
+
+        def watchdog():
+            while proc.poll() is None:
+                time.sleep(3)
+                if (time.time() - last_seen[0]) > STALL_SECONDS or (time.time() - started) > HARD_SECONDS:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    return
+
+        threading.Thread(target=watchdog, daemon=True).start()
+        for line in proc.stdout:
+            last_seen[0] = time.time()
+            line = line.rstrip()
+            if line:
+                tail.append(line)
+                if len(tail) > 40:
+                    tail.pop(0)
+        proc.wait(timeout=300)
+        rc = proc.returncode
+    except Exception as exc:
+        set_job(jid, status="error", error="مش قادر أنزّل الصور دي. جرّب تاني.", log=str(exc)[:400])
+        return
+
+    files = [f for f in outdir.rglob("*") if f.is_file() and f.suffix.lower() in IMAGE_EXT]
+    if not files:
+        set_job(jid, status="error", error=arabic_error("\n".join(tail)), log="\n".join(tail)[-1200:])
+        return
+
+    if len(files) == 1:
+        one = files[0]
+        set_job(jid, status="done", percent=100.0, path=str(one), filename=one.name.replace("None_", ""),
+                size=one.stat().st_size, mimetype="image/jpeg" if one.suffix.lower() in (".jpg", ".jpeg") else "image/" + one.suffix.lstrip(".").lower(),
+                site=urlparse(url).hostname)
+        return
+
+    files.sort()
+    zip_path = outdir / ("images-%s.zip" % jid[:8])
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in files:
+            z.write(f, arcname=f.name.replace("None_", ""))
+    set_job(jid, status="done", percent=100.0, path=str(zip_path), filename=zip_path.name,
+            size=zip_path.stat().st_size, mimetype="application/zip", count=len(files),
+            site=urlparse(url).hostname)
+
+
+def _guarded(jid, url, kind):
     SEM.acquire()
     try:
-        run_download(jid, url)
+        if kind == "image":
+            run_images(jid, url)
+        else:
+            run_download(jid, url)
     finally:
         SEM.release()
 
 
-def start_job(url):
+def start_job(url, kind="video"):
     jid = uuid.uuid4().hex
     d = WORK / jid
     d.mkdir(parents=True, exist_ok=True)
     with LOCK:
         JOBS[jid] = {"id": jid, "created": time.time(), "status": "working", "percent": 0.0,
                      "dir": str(d), "url": url, "site": urlparse(url).hostname,
-                     "speed": "", "eta": "", "filename": None, "size": 0, "error": None}
-    threading.Thread(target=lambda: _guarded(jid, url), daemon=True).start()
+                     "speed": "", "eta": "", "filename": None, "size": 0, "error": None,
+                     "kind": kind, "mimetype": "video/mp4", "count": 0}
+    threading.Thread(target=lambda: _guarded(jid, url, kind), daemon=True).start()
     return jid
 
 
 @app.get("/")
 def index():
+    return Response((STATIC / "index.html").read_text(encoding="utf-8"),
+                    mimetype="text/html; charset=utf-8",
+                    headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/share")
+def share():
     return Response((STATIC / "index.html").read_text(encoding="utf-8"),
                     mimetype="text/html; charset=utf-8",
                     headers={"Cache-Control": "no-cache"})
@@ -257,7 +333,10 @@ def api_start():
         running = sum(1 for j in JOBS.values() if j["status"] == "working")
     if running >= MAX_CONCURRENT:
         return jsonify(error="السيرفر مشغول بتحميل تاني. استنى دقيقة وجرّب."), 429
-    return jsonify(job=start_job(url))
+    kind = (data.get("kind") or "video").lower()
+    if kind not in ("video", "image"):
+        kind = "video"
+    return jsonify(job=start_job(url, kind))
 
 
 @app.get("/api/job/<jid>")
@@ -269,6 +348,7 @@ def api_job(jid):
         out = {"status": job["status"], "percent": job["percent"], "speed": job.get("speed", ""),
                "eta": job.get("eta", ""), "error": job.get("error"),
                "filename": job.get("filename"), "size": job.get("size", 0),
+               "kind": job.get("kind", "video"), "count": job.get("count", 0),
                "log": (job.get("log") or "")[-400:] if job["status"] == "error" else ""}
     return jsonify(out)
 
@@ -281,9 +361,10 @@ def download_file(jid):
             abort(404)
         path = Path(job["path"])
         name = job["filename"] or "video.mp4"
+        mime = job.get("mimetype") or "video/mp4"
     if not path.is_file():
         abort(404)
-    resp = send_file(path, mimetype="video/mp4", as_attachment=True,
+    resp = send_file(path, mimetype=mime, as_attachment=True,
                      download_name=name, conditional=True)
     resp.headers["Content-Disposition"] = "attachment; filename*=UTF-8''%s" % quote(name, safe="")
     resp.headers["Cache-Control"] = "no-store"
