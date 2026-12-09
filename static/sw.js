@@ -1,5 +1,6 @@
-const CACHE = 'dl-shell-v3';
-const SHELL = ['/', '/s/index.html', '/s/icon-192.png', '/manifest.webmanifest'];
+const CACHE = 'dl-shell-v4';
+const SCOPE = new URL('./', self.location).pathname;
+const SHELL = [SCOPE, SCOPE + 's/index.html', SCOPE + 's/icon-192.png', SCOPE + 'manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -17,9 +18,9 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(req.url);
   if (req.method !== 'GET') return;
   // never cache API, job polling or the file download itself
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/f/')) return;
+  if (url.pathname.startsWith(SCOPE + 'api/') || url.pathname.startsWith(SCOPE + 'f/')) return;
   if (req.mode === 'navigate') {
-    e.respondWith(fetch(req).catch(() => caches.match('/')));
+    e.respondWith(fetch(req).catch(() => caches.match(SCOPE)));
     return;
   }
   e.respondWith(caches.match(req).then((hit) => hit || fetch(req)));

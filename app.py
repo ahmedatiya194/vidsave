@@ -8,6 +8,8 @@ from urllib.parse import urlparse, quote
 
 from flask import Flask, request, jsonify, send_file, abort, Response
 
+import netguard
+
 BASE = Path(__file__).resolve().parent
 STATIC = BASE / "static"
 WORK = Path(os.environ.get("DL_WORK", "/tmp/dlwork"))
@@ -21,6 +23,11 @@ PER_IP_PER_HOUR = 25
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".avif")
 STALL_SECONDS = 70      # a job that makes no progress this long is killed
 HARD_SECONDS = 280      # absolute cap for one download
+
+TOKEN = (os.environ.get("DL_TOKEN") or "").strip()
+if len(TOKEN) < 24:
+    raise SystemExit("DL_TOKEN missing or too short - the service will not start without its gate")
+P = "/" + TOKEN
 
 app = Flask(__name__, static_folder=None)
 
@@ -42,27 +49,29 @@ def rate_ok(ip):
         return True
 
 
+# links to private, invite-only or joined Telegram content: never fetched
+PRIVATE_LINK = re.compile(r"(^|//)(t|telegram)\.me/(\+|joinchat/|c/|s/)|(^|//)telegram\.dog/", re.I)
+
+
 def clean_url(raw):
+    """Return (url, None) when the link is allowed, else (None, reason)."""
     u = (raw or "").strip()
     if not u or len(u) > 2000:
-        return None
+        return None, "bad"
     if not re.match(r"^https?://", u, re.I):
-        return None
-    host = urlparse(u).hostname or ""
+        return None, "bad"
+    parts = urlparse(u)
+    host = parts.hostname or ""
     if not host or "." not in host:
-        return None
+        return None, "bad"
+    if PRIVATE_LINK.search(u):
+        return None, "private"
     try:
-        infos = socket.getaddrinfo(host, None)
-    except Exception:
-        return u
-    for info in infos:
-        try:
-            addr = ipaddress.ip_address(info[4][0])
-        except ValueError:
-            continue
-        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
-            return None
-    return u
+        netguard.resolve_public(host, parts.port or (443 if parts.scheme.lower() == "https" else 80))
+    except netguard.Blocked as exc:
+        reason = "dns" if str(exc).startswith("cannot resolve") else "blocked"
+        return None, reason
+    return u, None
 
 
 ERRORS = [
@@ -92,6 +101,19 @@ def arabic_error(text):
     return "مش قادر أحمّل الفيديو ده. جرّب لينك تاني."
 
 
+def _note_denials(jid, guard):
+    """Keep a record when the network gate refused something mid-job."""
+    try:
+        denied = guard.summary().get("denied") or []
+    except Exception:
+        denied = []
+    if denied:
+        with LOCK:
+            job = JOBS.get(jid)
+            if job:
+                job["log"] = ("gate refused: " + "; ".join(denied[:5]))[:1200]
+
+
 def set_job(jid, **kw):
     with LOCK:
         job = JOBS.get(jid)
@@ -117,9 +139,20 @@ def reaper():
 
 
 def run_download(jid, url):
+    guard = netguard.GuardProxy().start()
+    try:
+        _run_download(jid, url, guard)
+    finally:
+        guard.stop()
+        _note_denials(jid, guard)
+
+
+def _run_download(jid, url, guard):
     outdir = Path(JOBS[jid]["dir"])
     cmd = [
         "yt-dlp",
+        "--ignore-config",
+        "--proxy", guard.url,
         "--impersonate", "chrome",
         "--no-playlist", "--no-warnings", "--newline", "--progress", "--no-part",
         "--socket-timeout", "15", "--retries", "1", "--fragment-retries", "3",
@@ -217,12 +250,16 @@ def _ig_pick(thumbnails):
     return [u for _, u in best.values()]
 
 
-def _ig_images(url, outdir):
+def _ig_images(url, outdir, guard=None):
     """Instagram photo posts: gallery-dl gets bounced to the login page, but
     yt-dlp's public web route still returns the post, just with no video.
     Ask it for the metadata and keep the pictures it lists."""
     cmd = [sys.executable, "-m", "yt_dlp", "-J", "--ignore-no-formats-error",
-           "--no-warnings", "--impersonate", "chrome", "--socket-timeout", "20", url]
+           "--ignore-config", "--no-warnings", "--impersonate", "chrome",
+           "--socket-timeout", "20"]
+    if guard is not None:
+        cmd += ["--proxy", guard.url]
+    cmd.append(url)
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=120).stdout
         data = json.loads(out)
@@ -238,9 +275,9 @@ def _ig_images(url, outdir):
             n += 1
             dest = outdir / ("%03d_%s.jpg" % (n, re.sub(r"[^A-Za-z0-9_-]", "", entry.get("id") or "image")))
             try:
-                req = urllib.request.Request(u, headers={"User-Agent": IG_UA, "Referer": "https://www.instagram.com/"})
-                with urllib.request.urlopen(req, timeout=40) as r:
-                    blob = r.read()
+                blob = netguard.guarded_urlopen(u, timeout=40, max_bytes=80 * 1024 * 1024,
+                                                headers={"User-Agent": IG_UA,
+                                                         "Referer": "https://www.instagram.com/"})
                 if len(blob) < 4000:
                     n -= 1
                     continue
@@ -253,15 +290,26 @@ def _ig_images(url, outdir):
 
 
 def run_images(jid, url):
+    guard = netguard.GuardProxy().start()
+    try:
+        _run_images(jid, url, guard)
+    finally:
+        guard.stop()
+        _note_denials(jid, guard)
+
+
+def _run_images(jid, url, guard):
     """gallery-dl: one image or a whole album/board."""
     outdir = Path(JOBS[jid]["dir"])
     if (urlparse(url).hostname or "").lower().endswith("instagram.com"):
-        early = _ig_images(url, outdir)
+        early = _ig_images(url, outdir, guard)
         if early:
             _finish_images(jid, url, early)
             return
     cmd = [
-        sys.executable, "-m", "gallery_dl", "--no-mtime", "--no-part", "--retries", "2",
+        sys.executable, "-m", "gallery_dl", "--config-ignore", "--no-mtime", "--no-part",
+        "--retries", "2", "--proxy", guard.url, "--http-timeout", "30",
+        "--filesize-max", "80M",
         "--dest", str(outdir),
         "-o", "filename={num:>03}_{filename}.{extension}",
         "-o", "directory=[]",
@@ -350,34 +398,45 @@ def start_job(url, kind="video"):
     return jid
 
 
-@app.get("/")
+@app.get(P + "/")
 def index():
     return Response((STATIC / "index.html").read_text(encoding="utf-8"),
                     mimetype="text/html; charset=utf-8",
                     headers={"Cache-Control": "no-cache"})
 
 
-@app.get("/share")
+@app.get(P + "/share")
 def share():
     return Response((STATIC / "index.html").read_text(encoding="utf-8"),
                     mimetype="text/html; charset=utf-8",
                     headers={"Cache-Control": "no-cache"})
 
 
-@app.get("/manifest.webmanifest")
+@app.get(P + "/manifest.webmanifest")
 def manifest():
-    return Response((STATIC / "manifest.webmanifest").read_text(encoding="utf-8"),
-                    mimetype="application/manifest+json")
+    data = json.loads((STATIC / "manifest.webmanifest").read_text(encoding="utf-8"))
+    data["start_url"] = P + "/"
+    data["scope"] = P + "/"
+    target = data.get("share_target") or {}
+    target["action"] = P + "/share"
+    data["share_target"] = target
+    for icon in data.get("icons") or []:
+        src = icon.get("src") or ""
+        if src.startswith("/"):
+            icon["src"] = P + src
+    return Response(json.dumps(data, ensure_ascii=False),
+                    mimetype="application/manifest+json",
+                    headers={"Cache-Control": "no-cache"})
 
 
-@app.get("/sw.js")
+@app.get(P + "/sw.js")
 def sw():
     return Response((STATIC / "sw.js").read_text(encoding="utf-8"),
                     mimetype="application/javascript",
-                    headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+                    headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": P + "/"})
 
 
-@app.get("/s/<path:name>")
+@app.get(P + "/s/<path:name>")
 def static_file(name):
     target = (STATIC / name).resolve()
     if STATIC not in target.parents or not target.is_file():
@@ -385,20 +444,25 @@ def static_file(name):
     return send_file(target, conditional=True)
 
 
-@app.get("/healthz")
+@app.get(P + "/healthz")
 def healthz():
     return jsonify(ok=True, jobs=len(JOBS))
 
 
-@app.post("/api/start")
+@app.post(P + "/api/start")
 def api_start():
     ip = (request.headers.get("X-Forwarded-For", request.remote_addr or "")).split(",")[0].strip()
     if not rate_ok(ip):
         return jsonify(error="كتير أوي على السيرفر. استنى شوية وجرّب تاني."), 429
     data = request.get_json(silent=True) or {}
-    url = clean_url(data.get("url"))
+    url, why = clean_url(data.get("url"))
     if not url:
-        return jsonify(error="اللينك مش صح. انسخ لينك الفيديو كامل (بيبدأ بـ https) والصقه."), 400
+        msg = {
+            "private": "لينكات تليجرام الخاصة أو المحمية مش هتتحمّل، التحميل للمحتوى العام بس.",
+            "blocked": "اللينك ده بيشاور على عنوان داخلي، مش هينفع أفتحه.",
+            "dns": "مش قادر أوصل للموقع ده. اتأكد من اللينك وجرّب تاني.",
+        }.get(why, "اللينك مش صح. انسخ لينك الفيديو كامل (بيبدأ بـ https) والصقه.")
+        return jsonify(error=msg), 400
     with LOCK:
         running = sum(1 for j in JOBS.values() if j["status"] == "working")
     if running >= MAX_CONCURRENT:
@@ -409,7 +473,7 @@ def api_start():
     return jsonify(job=start_job(url, kind))
 
 
-@app.get("/api/job/<jid>")
+@app.get(P + "/api/job/<jid>")
 def api_job(jid):
     with LOCK:
         job = JOBS.get(jid)
@@ -423,7 +487,7 @@ def api_job(jid):
     return jsonify(out)
 
 
-@app.get("/f/<jid>")
+@app.get(P + "/f/<jid>")
 def download_file(jid):
     with LOCK:
         job = JOBS.get(jid)

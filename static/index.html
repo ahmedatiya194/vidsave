@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>تحميل فيديوهات</title>
 <meta name="theme-color" content="#0e1116">
-<link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" sizes="192x192" href="/s/icon-192.png">
-<link rel="apple-touch-icon" href="/s/icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" sizes="192x192" href="s/icon-192.png">
+<link rel="apple-touch-icon" href="s/icon-180.png">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="تحميل">
@@ -78,7 +78,7 @@
 <body>
 <main>
   <div class="brand">
-    <img src="/s/icon-192.png" alt="">
+    <img src="s/icon-192.png" alt="">
     <h1>تحميل فيديوهات</h1>
   </div>
   <p class="sub">الصق لينك الفيديو من أي موقع، والملف ينزل على تليفونك على طول.</p>
@@ -157,14 +157,14 @@
     doneName.textContent = job.filename || (kind === 'image' ? 'الصور' : 'الفيديو');
     if (job.count > 1) doneName.textContent = job.count + ' صور في ملف واحد (zip)';
     doneSize.textContent = fmtSize(job.size);
-    save.href = '/f/' + job.id;
+    save.href = 'f/' + job.id;
     show(done);
     // try to land the file without an extra tap; the button stays as fallback
     setTimeout(function(){ try { save.click(); } catch(e){} }, 500);
   }
 
   function tick(id){
-    fetch('/api/job/' + id, {cache:'no-store'}).then(function(r){
+    fetch('api/job/' + id, {cache:'no-store'}).then(function(r){
       if (!r.ok) throw new Error('gone');
       return r.json();
     }).then(function(j){
@@ -198,7 +198,7 @@
     bar.style.width = '3%'; pct.textContent = '0%'; spd.textContent = '';
     jobname.textContent = 'بنجهّز التحميل…';
     show(work);
-    fetch('/api/start', {
+    fetch('api/start', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({url: u, kind: kind})
     }).then(function(r){ return r.json().then(function(j){ return {ok:r.ok, j:j}; }); })
@@ -230,7 +230,7 @@
   });
 
   // opened from the Android share sheet: /share?text=...&url=...
-  if (location.pathname === '/share' || location.search.length > 1) {
+  if (location.pathname.replace(/\/+$/, '').endsWith('/share') || location.search.length > 1) {
     var q = new URLSearchParams(location.search);
     var shared = (q.get('url') || '') + ' ' + (q.get('text') || '') + ' ' + (q.get('title') || '');
     var found = shared.match(/https?:[^\s]+/);
@@ -239,7 +239,7 @@
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', function(){
-      navigator.serviceWorker.register('/sw.js').catch(function(){});
+      navigator.serviceWorker.register('sw.js').catch(function(){});
     });
   }
 })();
